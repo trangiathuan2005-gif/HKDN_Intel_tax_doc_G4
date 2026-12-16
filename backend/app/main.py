@@ -25,6 +25,7 @@ from .authz import (
     client_for,
     document_for,
     job_for,
+    visible_documents_condition,
     require_engagement,
     require_system,
     visible_document_ids,
@@ -32,7 +33,13 @@ from .authz import (
 from .db import get_db
 from .errors import ApiError, api_error_handler
 from .models import Batch, Client, Document, ProcessingJob, StateEvent, Submission
-from .domain_models import TaxEntity
+from .domain_models import (
+    TaxEntity,
+    ExtractionRun,
+    ExtractedField,
+    FieldValidation,
+    DocumentValidation,
+)
 from .schemas import (
     BatchIn,
     BatchOut,
@@ -41,17 +48,22 @@ from .schemas import (
     DeadLetterListOut,
     DocumentOut,
     DocumentReceipt,
+    DocumentStatusOut,
     ErrorBody,
     JobErrorOut,
     JobList,
     JobOut,
     Manifest,
     RetryPolicyOut,
+    StateEventOut,
     TaxEntityIn,
     TaxEntityOut,
+    SubmissionHistory,
+    DocumentExtractionOut,
 )
 from .states import State
 from .storage import LocalWriteOnceStore, OriginalExists
+
 _cors_origins = [
     origin.strip()
     for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
@@ -249,14 +261,11 @@ def create_tax_entity(client_id: str, body: TaxEntityIn, db: Session = Depends(g
 
         raise
 
-
     db.refresh(entity)
 
     return TaxEntityOut(id=entity.id, client_id=entity.client_id, tax_id=entity.tax_id,
                         legal_name=entity.legal_name, address=entity.address,
                         representative_name=entity.representative_name, is_active=entity.is_active)
-
-
 
 
 @app.post(
@@ -321,7 +330,6 @@ def create_batch(
     )
 
 
-
 @app.post("/batches/{batch_id}/documents", status_code=201, response_model=DocumentReceipt,
           responses={200: {"model": DocumentReceipt, "description": "File đã có; trả Document ID cũ"}, **UPLOAD_ERRORS})
 def upload_document(
@@ -357,12 +365,110 @@ def upload_document(
                 raise
 
 
+@app.get(
+    "/submissions",
+    response_model=SubmissionHistory,
+    responses=_errors(401),
+)
+def list_submissions(
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    """Lịch sử tiếp nhận trên tất cả batch mà người dùng có quyền xem."""
+
+    scope = visible_documents_condition(user)
+
+    total = db.scalar(
+        select(func.count())
+        .select_from(Submission)
+        .join(Batch, Batch.id == Submission.batch_id)
+        .where(scope)
+    ) or 0
+
+    rows = db.execute(
+        select(Submission, Document.status)
+        .join(Batch, Batch.id == Submission.batch_id)
+        .outerjoin(Document, Submission.document_id == Document.id)
+        .where(scope)
+        .order_by(Submission.received_at.desc(), Submission.id.desc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
+
+    items = [
+        {
+            "submission_id": submission.id,
+            "batch_id": submission.batch_id,
+            "file_name": submission.file_name,
+            "size": submission.size,
+            "sha256": submission.sha256,
+            "outcome": submission.outcome,
+            "reason": submission.reason,
+            "document_id": submission.document_id,
+            "status": status,
+            "uploaded_by": submission.actor,
+            "received_at": _iso(submission.received_at),
+        }
+        for submission, status in rows
+    ]
+
+    return SubmissionHistory(
+        total=total,
+        limit=limit,
+        offset=offset,
+        items=items,
+    )
+
+
 @app.get("/documents/{document_id}", response_model=DocumentOut, responses=_errors(401, 404))
 def get_document(document_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
     doc = document_for(db, user, document_id)
     return DocumentOut(document_id=doc.id, batch_id=doc.batch_id, file_name=doc.original_name, size=doc.size,
                        sha256=doc.sha256, mime_type=doc.mime_type, page_count=doc.page_count, status=doc.status,
                        uploaded_by=doc.uploaded_by, received_at=_iso(doc.received_at))
+
+
+@app.get("/documents/{document_id}/status", response_model=DocumentStatusOut, responses=_errors(401, 404))
+def get_document_status(document_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    """Trạng thái xử lý hiện tại, lỗi gần nhất (nếu có) và lịch sử chuyển trạng thái của tài liệu (G4T-5)."""
+    doc = document_for(db, user, document_id)
+    events = db.scalars(
+        select(StateEvent)
+        .where(StateEvent.document_id == doc.id)
+        .order_by(StateEvent.at.asc(), StateEvent.id.asc())
+    ).all()
+    latest_job = db.scalar(
+        select(ProcessingJob)
+        .where(ProcessingJob.document_id == doc.id)
+        .order_by(ProcessingJob.attempt_no.desc(), ProcessingJob.created_at.desc())
+        .limit(1)
+    )
+    latest_error = None
+    if latest_job is not None and latest_job.error_code:
+        latest_error = JobErrorOut(
+            code=latest_job.error_code,
+            message=latest_job.error_message or "",
+            retryable=bool(latest_job.error_retryable),
+        )
+    return DocumentStatusOut(
+        document_id=doc.id,
+        status=doc.status,
+        latest_job_status=latest_job.status if latest_job else None,
+        latest_error=latest_error,
+        events=[
+            StateEventOut(
+                id=ev.id,
+                from_state=ev.from_state,
+                to_state=ev.to_state,
+                actor=ev.actor,
+                reason=ev.reason,
+                at=_iso(ev.at),
+            )
+            for ev in events
+        ],
+    )
 
 
 @app.get("/batches/{batch_id}/manifest", response_model=Manifest, responses=_errors(401, 404))
@@ -379,6 +485,119 @@ def manifest(batch_id: str, db: Session = Depends(get_db), user: User = Depends(
         "submission_id": s.id, "file_name": s.file_name, "size": s.size, "sha256": s.sha256, "outcome": s.outcome,
         "reason": s.reason, "document_id": s.document_id, "status": status, "uploaded_by": s.actor,
         "received_at": _iso(s.received_at)} for s, status in rows])
+
+
+@app.get(
+    "/documents/{document_id}/extraction",
+    response_model=DocumentExtractionOut,
+    responses=_errors(401, 404),
+)
+def get_document_extraction(
+    document_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    """Trả kết quả trích xuất mới nhất và lịch sử validation của chứng từ."""
+
+    doc = document_for(db, user, document_id)
+
+    run = db.scalar(
+        select(ExtractionRun)
+        .where(ExtractionRun.document_id == doc.id)
+        .order_by(
+            ExtractionRun.started_at.desc(),
+            ExtractionRun.id.desc(),
+        )
+        .limit(1)
+    )
+
+    if run is None:
+        return DocumentExtractionOut(
+            document_id=doc.id,
+            run=None,
+            fields=[],
+            field_validations=[],
+            document_validations=[],
+        )
+
+    field_rows = db.scalars(
+        select(ExtractedField)
+        .where(ExtractedField.extraction_run_id == run.id)
+        .order_by(ExtractedField.created_at, ExtractedField.id)
+    ).all()
+
+    field_ids = [field.id for field in field_rows]
+
+    validation_rows = []
+    if field_ids:
+        validation_rows = db.scalars(
+            select(FieldValidation)
+            .where(FieldValidation.extracted_field_id.in_(field_ids))
+            .order_by(FieldValidation.created_at, FieldValidation.id)
+        ).all()
+
+    document_validation_rows = db.scalars(
+        select(DocumentValidation)
+        .where(DocumentValidation.document_id == doc.id)
+        .order_by(DocumentValidation.created_at, DocumentValidation.id)
+    ).all()
+
+    return DocumentExtractionOut(
+        document_id=doc.id,
+        run={
+            "id": run.id,
+            "job_id": run.job_id,
+            "extractor_name": run.extractor_name,
+            "extractor_version": run.extractor_version,
+            "status": run.status,
+            "started_at": _iso(run.started_at),
+            "finished_at": _iso_or_none(run.finished_at),
+            "error_code": run.error_code,
+            "metadata": run.metadata_json,
+        },
+        fields=[
+            {
+                "id": field.id,
+                "field_name": field.field_name,
+                "raw_value": field.raw_value,
+                "normalized_value": field.normalized_value,
+                "confidence": (
+                    float(field.confidence)
+                    if field.confidence is not None
+                    else None
+                ),
+                "source_anchor": field.source_anchor,
+                "field_status": field.field_status,
+                "extraction_method": field.extraction_method,
+            }
+            for field in field_rows
+        ],
+        field_validations=[
+            {
+                "id": item.id,
+                "extracted_field_id": item.extracted_field_id,
+                "rule_code": item.rule_code,
+                "status": item.status,
+                "message": item.message,
+                "expected_value": item.expected_value,
+                "actual_value": item.actual_value,
+                "created_at": _iso(item.created_at),
+            }
+            for item in validation_rows
+        ],
+        document_validations=[
+            {
+                "id": item.id,
+                "validation_scope": item.validation_scope,
+                "rule_code": item.rule_code,
+                "status": item.status,
+                "message": item.message,
+                "details": item.details,
+                "created_at": _iso(item.created_at),
+            }
+            for item in document_validation_rows
+        ],
+    )
 
 
 def _iso_or_none(value: datetime | None) -> str | None:
@@ -474,3 +693,4 @@ def list_document_jobs(document_id: str, job_type: str = "extract", db: Session 
         .order_by(ProcessingJob.attempt_no)).all()
     items = [_job_out(job) for job in rows]
     return JobList(document_id=doc.id, latest=items[-1] if items else None, items=items)
+    
